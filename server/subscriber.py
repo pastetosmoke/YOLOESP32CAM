@@ -128,6 +128,7 @@ import json, time, requests, threading, hashlib
 from datetime import datetime, timezone, timedelta
 JST = timezone(timedelta(hours=9))
 import paho.mqtt.client as mqtt
+from cameras import load_cameras, valid_face_name
 
 
 def _mqtt_auth(_c):
@@ -144,10 +145,9 @@ MODEL_DIR = os.getenv('MODEL_DIR', '/model')
 pathlib.Path(SAVE_DIR).mkdir(parents=True, exist_ok=True)
 pathlib.Path(MODEL_DIR).mkdir(parents=True, exist_ok=True)
 
-FRIGATE_URL      = os.getenv('FRIGATE_URL',   'http://frigate:5000')
-CAMERA_NAME      = os.getenv('CAMERA_NAME',   'doorscope')
-SNAP_URL_OVERRIDE = os.getenv('SNAP_URL', '')
-ESP32_CTRL_URL   = os.getenv('ESP32_CTRL_URL', 'http://192.168.1.151/control')
+CAMERAS          = load_cameras()
+for _c in CAMERAS:
+    pathlib.Path(_c.save_dir).mkdir(parents=True, exist_ok=True)
 POLL_INTERVAL    = float(os.getenv('POLL_INTERVAL', '2'))  # Reduced from 5s for faster motion capture
 SNAP_TIMEOUT     = float(os.getenv('SNAP_TIMEOUT', '10'))
 SAVE_COOLDOWN    = int(os.getenv('SAVE_COOLDOWN', '20'))
@@ -159,7 +159,6 @@ DISCORD_WEBHOOK  = os.getenv('DISCORD_WEBHOOK', '')
 NOTIFY_LABELS    = set(os.getenv('NOTIFY_LABELS', 'person').split(','))
 NOTIFY_MIN_CONF  = float(os.getenv('NOTIFY_MIN_CONF', '0.25'))
 NOTIFY_COOLDOWN  = int(os.getenv('NOTIFY_COOLDOWN', '60'))
-_last_notify     = 0.0
 
 # YOLO: yolov8n は夜間ノイズで誤検出が多く、閾値0.20では person が20〜38%で頻発した。
 # YOLO11s へ更新し、推論段階で閾値(NOTIFY_MIN_CONF)と person クラス(0)のみに絞る。
@@ -168,18 +167,33 @@ YOLO_PERSON_ONLY = os.getenv('YOLO_PERSON_ONLY', '1') == '1'
 # 連続フレーム確認: 単発の誤検知(夜間の舗装路をpersonと誤認 等)で通知しないため、
 # 同じラベルが CONFIRM_FRAMES 回連続で閾値以上になった時だけ通知する。
 CONFIRM_FRAMES   = int(os.getenv('YOLO_CONFIRM_FRAMES', '2'))
-_streak          = {}
 
 # Send Telegram offline alert if no new frames for this many seconds
 OFFLINE_ALERT_AFTER = int(os.getenv('OFFLINE_ALERT_AFTER', '120'))
-_last_live_frame = time.time()
-_offline_alerted = False
+
+
+class CamState:
+    """Per-camera runtime state; each camera is polled by its own thread."""
+    def __init__(self):
+        self.last_notify = 0.0
+        self.last_live_frame = time.time()
+        self.offline_alerted = False
+        self.streak = {}
+
+STATE = {c.name: CamState() for c in CAMERAS}
+
+# One model is shared by all cameras, so inference runs one frame at a time
+_infer_lock = threading.RLock()
 
 _yolo = None
 _yolo_next_attempt = 0.0
 _YOLO_RETRY_S = 300
 
 def get_yolo():
+    with _infer_lock:
+        return _load_yolo()
+
+def _load_yolo():
     global _yolo, _yolo_next_attempt
     if _yolo is not None:
         return _yolo
@@ -205,7 +219,8 @@ def run_yolo(image_path):
         kwargs = {'verbose': False, 'conf': NOTIFY_MIN_CONF}
         if YOLO_PERSON_ONLY:
             kwargs['classes'] = [0]
-        results = model(image_path, **kwargs)
+        with _infer_lock:
+            results = model(image_path, **kwargs)
         detections = {}
         boxes = []
         for r in results:
@@ -223,7 +238,7 @@ def run_yolo(image_path):
         print(f'YOLO inference error: {e}', flush=True)
         return {}, []
 
-def confirm_detections(detections):
+def confirm_detections(detections, _streak):
     """Keep only labels detected for CONFIRM_FRAMES consecutive frames."""
     confirmed = {}
     for label in NOTIFY_LABELS:
@@ -303,6 +318,10 @@ def load_known_faces():
     return _known_faces_cache
 
 def recognize_face(image_path, tolerance=0.6):
+    with _infer_lock:
+        return _recognize_face(image_path, tolerance)
+
+def _recognize_face(image_path, tolerance):
     """Recognize face in image, return (name, distance) or (None, 1.0)"""
     if not FACE_RECOGNITION_AVAILABLE:
         return None, 1.0
@@ -404,17 +423,17 @@ def send_notify(text=None, image_path=None, caption=None):
         return send_discord(text=text, image_path=image_path, caption=caption)
     return send_telegram(text=text, image_path=image_path, caption=caption)
 
-def notify_phone(save_path, detections):
-    global _last_notify
+def notify_phone(cam, save_path, detections):
+    st = STATE[cam.name]
     triggered = {k: v for k, v in detections.items()
                  if k in NOTIFY_LABELS and v >= NOTIFY_MIN_CONF}
     if not triggered:
         return
     now = time.time()
-    if now - _last_notify < NOTIFY_COOLDOWN:
-        print(f'Notify cooldown ({int(NOTIFY_COOLDOWN-(now-_last_notify))}s)', flush=True)
+    if now - st.last_notify < NOTIFY_COOLDOWN:
+        print(f'[{cam.label}] Notify cooldown ({int(NOTIFY_COOLDOWN-(now-st.last_notify))}s)', flush=True)
         return
-    _last_notify = now
+    st.last_notify = now
     label_str = ', '.join(f'{k}({v:.0%})' for k, v in triggered.items())
 
     # Face recognition for person detection
@@ -427,92 +446,107 @@ def notify_phone(save_path, detections):
             face_label = f' [Unknown person {distance:.2f}]'
         print(f'Face recognition: {face_label}', flush=True)
 
-    caption = f'Doorscope: {label_str}{face_label}  {time.strftime("%H:%M:%S")}'
+    caption = f'{cam.label}: {label_str}{face_label}  {time.strftime("%H:%M:%S")}'
     ok = send_notify(image_path=save_path, caption=caption)
-    print(f'Notify: {label_str}{face_label} ({"ok" if ok else "fail"})', flush=True)
+    print(f'[{cam.label}] Notify: {label_str}{face_label} ({"ok" if ok else "fail"})', flush=True)
 
-_snap_url = SNAP_URL_OVERRIDE if SNAP_URL_OVERRIDE else f'{FRIGATE_URL}/api/{CAMERA_NAME}/latest.jpg'
 _started_at = time.time()
 
-def handle_now():
+def select_cameras(name):
+    """Cameras matching name; all of them if no name is given; None if unknown."""
+    if not name:
+        return CAMERAS
+    found = [c for c in CAMERAS if c.name == name.lower()]
+    if not found:
+        send_notify(text=f'カメラ "{name}" はありません: {", ".join(c.name for c in CAMERAS)}')
+        return None
+    return found
+
+def select_one(name):
+    """Settings must go to one specific camera."""
+    cams = select_cameras(name)
+    if cams and len(cams) > 1:
+        send_notify(text=f'カメラ名を付けてください: {", ".join(c.name for c in CAMERAS)}')
+        return None
+    return cams[0] if cams else None
+
+def handle_now(cam):
     ts = datetime.now(JST).strftime('%H:%M:%S')
-    path = os.path.join(SAVE_DIR, '.now_tmp.jpg')
+    path = os.path.join(cam.save_dir, '.now_tmp.jpg')
     try:
-        resp = requests.get(_snap_url, timeout=SNAP_TIMEOUT)
+        resp = requests.get(cam.snap_url, timeout=SNAP_TIMEOUT)
         if resp.status_code == 200 and len(resp.content) > 1000:
             with open(path, 'wb') as f:
                 f.write(resp.content)
             stamp_timestamp(path)
-            send_notify(image_path=path, caption=f'Doorscope now  {ts}')
+            send_notify(image_path=path, caption=f'{cam.label} now  {ts}')
             print('TG /now: fresh frame sent', flush=True)
             return
     except Exception as e:
         print(f'TG /now capture error: {e}', flush=True)
     # Fresh capture failed: fall back to the last polled frame
-    tmp = os.path.join(SAVE_DIR, '.poll_tmp.jpg')
+    tmp = os.path.join(cam.save_dir, '.poll_tmp.jpg')
     if os.path.exists(tmp):
         age = int(time.time() - os.path.getmtime(tmp))
-        send_notify(image_path=tmp, caption=f'Doorscope ({age}s前のキャッシュ)  {ts}')
+        send_notify(image_path=tmp, caption=f'{cam.label} ({age}s前のキャッシュ)  {ts}')
         print('TG /now: cached frame sent', flush=True)
     else:
-        send_notify(text=f'[Doorscope] 画像取得失敗  {ts}')
+        send_notify(text=f'[{cam.label}] 画像取得失敗  {ts}')
 
-def esp32_set(var, val):
+def esp32_set(cam, var, val):
     try:
-        r = requests.get(ESP32_CTRL_URL, params={'var': var, 'val': val}, timeout=6)
+        r = requests.get(cam.ctrl_url, params={'var': var, 'val': val}, timeout=6)
         return r.status_code == 200
     except Exception as e:
         print(f'esp32_set {var}={val} error: {e}', flush=True)
         return False
 
-def handle_bright(arg):
+def handle_bright(cam, arg):
     try:
         lvl = int(arg)
         assert -2 <= lvl <= 2
     except Exception:
         send_notify(text='使い方: /bright -2〜2  (マイナス=暗く、プラス=明るく)')
         return
-    ok_b = esp32_set('brightness', lvl)
-    ok_a = esp32_set('ae_level', lvl)
+    ok_b = esp32_set(cam, 'brightness', lvl)
+    ok_a = esp32_set(cam, 'ae_level', lvl)
     state = 'ok' if (ok_b and ok_a) else ('一部失敗' if (ok_b or ok_a) else '失敗(カメラ無応答)')
-    send_notify(text=f'明るさ設定: brightness={lvl} ae_level={lvl} ({state})')
+    send_notify(text=f'[{cam.label}] 明るさ設定: brightness={lvl} ae_level={lvl} ({state})')
     print(f'TG /bright {lvl}: {state}', flush=True)
     if ok_b or ok_a:
         time.sleep(2)  # let AE settle before the confirmation shot
-        handle_now()
+        handle_now(cam)
 
-def handle_cam(var, val):
-    ok = esp32_set(var, val)
-    send_notify(text=f'/cam {var}={val} ({"ok" if ok else "失敗"})')
+def handle_cam(cam, var, val):
+    ok = esp32_set(cam, var, val)
+    send_notify(text=f'[{cam.label}] /cam {var}={val} ({"ok" if ok else "失敗"})')
     print(f'TG /cam {var}={val}: {"ok" if ok else "fail"}', flush=True)
     if ok:
         time.sleep(2)
-        handle_now()
+        handle_now(cam)
 
 _FRAMESIZES = {0: '96x96', 1: 'QQVGA', 2: 'QCIF', 3: 'HQVGA', 4: '240x240',
                5: 'QVGA', 6: 'CIF', 7: 'HVGA', 8: 'VGA', 9: 'SVGA',
                10: 'XGA', 11: 'HD', 12: 'SXGA', 13: 'UXGA'}
 
-def get_esp32_status():
-    status_url = ESP32_CTRL_URL.rsplit('/', 1)[0] + '/status'
+def get_esp32_status(cam):
     try:
-        r = requests.get(status_url, timeout=SNAP_TIMEOUT)
+        r = requests.get(cam.status_url, timeout=SNAP_TIMEOUT)
         if r.status_code == 200:
             return r.json()
     except Exception as e:
         print(f'esp32 status error: {e}', flush=True)
     return None
 
-def handle_status():
+def handle_status(cam):
     ts = datetime.now(JST).strftime('%H:%M:%S')
-    frame_age = int(time.time() - _last_live_frame)
+    frame_age = int(time.time() - STATE[cam.name].last_live_frame)
     up_min = int((time.time() - _started_at) / 60)
     yolo_state = 'loaded' if _yolo is not None else 'not loaded'
-    cam_host = ESP32_CTRL_URL.split('//')[1].split('/')[0]
-    st = get_esp32_status()
+    st = get_esp32_status(cam)
     if st is not None:
         fs = st.get('framesize')
-        cam = (f'ESP32 ({cam_host}): online\n'
+        cam_text = (f'ESP32 ({cam.host}): online\n'
                f'  解像度={_FRAMESIZES.get(fs, fs)} JPEG品質={st.get("quality")}\n'
                f'  brightness={st.get("brightness")} ae_level={st.get("ae_level")} '
                f'contrast={st.get("contrast")} saturation={st.get("saturation")}\n'
@@ -520,39 +554,39 @@ def handle_status():
                f'ゲイン: agc={st.get("agc")} gainceiling={st.get("gainceiling")}\n'
                f'  awb={st.get("awb")} vflip={st.get("vflip")} hmirror={st.get("hmirror")}')
     else:
-        cam = f'ESP32 ({cam_host}): 応答なし'
-    msg = (f'[Doorscope status]  {ts}\n'
-           f'{cam}\n'
+        cam_text = f'ESP32 ({cam.host}): 応答なし'
+    msg = (f'[{cam.label} status]  {ts}\n'
+           f'{cam_text}\n'
            f'last frame: {frame_age}s ago\n'
            f'YOLO: {yolo_state}\n'
            f'subscriber uptime: {up_min}min')
     send_notify(text=msg)
 
-def send_menu():
+def send_menu(cam):
     kb = {'inline_keyboard': [
-        [{'text': '📷 今すぐ撮影', 'callback_data': 'now'},
-         {'text': '📊 ステータス', 'callback_data': 'status'}],
+        [{'text': '📷 今すぐ撮影', 'callback_data': f'{cam.name}|now'},
+         {'text': '📊 ステータス', 'callback_data': f'{cam.name}|status'}],
         [{'text': '── 明るさ ──', 'callback_data': 'noop'}],
-        [{'text': '-2', 'callback_data': 'bright:-2'},
-         {'text': '-1', 'callback_data': 'bright:-1'},
-         {'text': '0',  'callback_data': 'bright:0'},
-         {'text': '+1', 'callback_data': 'bright:1'},
-         {'text': '+2', 'callback_data': 'bright:2'}],
+        [{'text': '-2', 'callback_data': f'{cam.name}|bright:-2'},
+         {'text': '-1', 'callback_data': f'{cam.name}|bright:-1'},
+         {'text': '0',  'callback_data': f'{cam.name}|bright:0'},
+         {'text': '+1', 'callback_data': f'{cam.name}|bright:1'},
+         {'text': '+2', 'callback_data': f'{cam.name}|bright:2'}],
         [{'text': '── ゲイン上限(夜間感度) ──', 'callback_data': 'noop'}],
-        [{'text': '低(8x)',  'callback_data': 'gain:2'},
-         {'text': '中(16x)', 'callback_data': 'gain:3'},
-         {'text': '高(32x)', 'callback_data': 'gain:4'}],
+        [{'text': '低(8x)',  'callback_data': f'{cam.name}|gain:2'},
+         {'text': '中(16x)', 'callback_data': f'{cam.name}|gain:3'},
+         {'text': '高(32x)', 'callback_data': f'{cam.name}|gain:4'}],
         [{'text': '── 解像度 ──', 'callback_data': 'noop'}],
-        [{'text': 'QVGA', 'callback_data': 'fs:5'},
-         {'text': 'CIF',  'callback_data': 'fs:6'},
-         {'text': 'VGA',  'callback_data': 'fs:8'},
-         {'text': 'SVGA', 'callback_data': 'fs:9'}],
-        [{'text': '🔧 標準設定に戻す', 'callback_data': 'reapply'}],
+        [{'text': 'QVGA', 'callback_data': f'{cam.name}|fs:5'},
+         {'text': 'CIF',  'callback_data': f'{cam.name}|fs:6'},
+         {'text': 'VGA',  'callback_data': f'{cam.name}|fs:8'},
+         {'text': 'SVGA', 'callback_data': f'{cam.name}|fs:9'}],
+        [{'text': '🔧 標準設定に戻す', 'callback_data': f'{cam.name}|reapply'}],
     ]}
     try:
         requests.post(f'{TG_API}/sendMessage', json={
             'chat_id': TELEGRAM_CHAT_ID,
-            'text': '[Doorscope 設定メニュー]',
+            'text': f'[{cam.label} 設定メニュー]',
             'reply_markup': kb,
         }, timeout=10)
     except Exception as e:
@@ -570,30 +604,34 @@ def handle_callback(cb):
     if chat_id != str(TELEGRAM_CHAT_ID) or data == 'noop':
         return
     print(f'TG menu tap: {data}', flush=True)
+    cam_name, _, data = data.partition('|')
+    cam = next((c for c in CAMERAS if c.name == cam_name), None)
+    if cam is None:
+        return
     if data == 'now':
-        handle_now()
+        handle_now(cam)
     elif data == 'status':
-        handle_status()
+        handle_status(cam)
     elif data.startswith('bright:'):
-        handle_bright(data.split(':', 1)[1])
+        handle_bright(cam, data.split(':', 1)[1])
     elif data.startswith('gain:'):
-        handle_cam('gainceiling', data.split(':', 1)[1])
+        handle_cam(cam, 'gainceiling', data.split(':', 1)[1])
     elif data.startswith('fs:'):
-        handle_cam('framesize', data.split(':', 1)[1])
+        handle_cam(cam, 'framesize', data.split(':', 1)[1])
     elif data == 'reapply':
-        configure_esp32_camera()
-        send_notify(text='標準設定を再適用しました')
+        configure_esp32_camera(cam)
+        send_notify(text=f'[{cam.label}] 標準設定を再適用しました')
         time.sleep(2)
-        handle_now()
+        handle_now(cam)
 
-def handle_register(name):
+def handle_register(cam, name):
     """Register latest detection image as known face"""
-    if not name or len(name) < 1:
+    if not valid_face_name(name):
         send_notify(text='Usage: /register <name>  Example: /register Alice')
         return
 
     import glob as glob_mod
-    snapshots = glob_mod.glob(os.path.join(SAVE_DIR, '*.jpg'))
+    snapshots = glob_mod.glob(os.path.join(cam.save_dir, '*.jpg'))
     if not snapshots:
         send_notify(text='No detection images available')
         return
@@ -606,9 +644,10 @@ def handle_register(name):
     dest = os.path.join(known_dir, os.path.basename(latest))
     shutil.copy(latest, dest)
 
-    load_known_faces()
+    with _infer_lock:
+        load_known_faces()
 
-    msg = f'[Doorscope] {name} registered. Next visit will show [Known: {name}]'
+    msg = f'[{cam.label}] {name} registered. Next visit will show [Known: {name}]'
     send_notify(text=msg)
     print(f'Face registered: {name}', flush=True)
 
@@ -657,36 +696,45 @@ def telegram_command_loop():
                 if not parts:
                     continue
                 cmd = parts[0].lower().split('@')[0]
+                args = parts[1:]
                 if cmd == '/menu':
-                    send_menu()
+                    for cam in select_cameras(args[0] if args else '') or []:
+                        send_menu(cam)
                 elif cmd == '/now':
-                    handle_now()
+                    for cam in select_cameras(args[0] if args else '') or []:
+                        handle_now(cam)
                 elif cmd == '/status':
-                    handle_status()
+                    for cam in select_cameras(args[0] if args else '') or []:
+                        handle_status(cam)
                 elif cmd == '/bright':
-                    handle_bright(parts[1] if len(parts) > 1 else '')
+                    cam = select_one(args[1] if len(args) > 1 else '')
+                    if cam:
+                        handle_bright(cam, args[0] if args else '')
                 elif cmd == '/register':
-                    handle_register(parts[1] if len(parts) > 1 else '')
+                    cam = select_one(args[1] if len(args) > 1 else '')
+                    if cam:
+                        handle_register(cam, args[0] if args else '')
                 elif cmd == '/cam':
-                    if len(parts) >= 3:
-                        handle_cam(parts[1], parts[2])
+                    if len(args) >= 2:
+                        cam = select_one(args[2] if len(args) > 2 else '')
+                        if cam:
+                            handle_cam(cam, args[0], args[1])
                     else:
-                        send_notify(text='使い方: /cam <var> <val>  例: /cam contrast 1')
+                        send_notify(text='使い方: /cam <var> <val> [カメラ名]  例: /cam contrast 1')
         except Exception as e:
             print(f'TG poll error: {e}', flush=True)
 
-def check_offline_alert():
-    global _last_live_frame, _offline_alerted
-    now = time.time()
-    stale_secs = now - _last_live_frame
-    if stale_secs > OFFLINE_ALERT_AFTER and not _offline_alerted:
+def check_offline_alert(cam):
+    st = STATE[cam.name]
+    stale_secs = time.time() - st.last_live_frame
+    if stale_secs > OFFLINE_ALERT_AFTER and not st.offline_alerted:
         mins = int(stale_secs / 60)
-        msg = f'[Doorscope] Camera offline: no new frames for {mins} min ({time.strftime("%H:%M:%S")})'
+        msg = f'[{cam.label}] Camera offline: no new frames for {mins} min ({time.strftime("%H:%M:%S")})'
         ok = send_notify(text=msg)
-        print(f'Offline alert sent ({"ok" if ok else "fail"})', flush=True)
-        _offline_alerted = True
-    elif stale_secs <= 60:
-        _offline_alerted = False
+        print(f'[{cam.label}] Offline alert sent ({"ok" if ok else "fail"})', flush=True)
+        st.offline_alerted = True
+    elif stale_secs <= OFFLINE_ALERT_AFTER:
+        st.offline_alerted = False
 
 _faces_flag = os.path.join(SAVE_DIR, '.faces_dirty')
 _faces_flag_mtime = 0.0
@@ -700,7 +748,8 @@ def check_faces_reload():
         return
     if m != _faces_flag_mtime:
         _faces_flag_mtime = m
-        names = load_known_faces()
+        with _infer_lock:
+            names = load_known_faces()
         print(f'Known faces reloaded: {list(names)}', flush=True)
 
 def make_mqtt():
@@ -716,7 +765,7 @@ def make_mqtt():
             print(f'MQTT connect failed: {e}, retrying...', flush=True)
             time.sleep(5)
 
-def configure_esp32_camera():
+def configure_esp32_camera(cam):
     # Minimal settings: just raise AEC target brightness, leave everything else on auto
     settings = [
         ('aec',            1),  # auto exposure on
@@ -740,41 +789,35 @@ def configure_esp32_camera():
     ok = 0
     for var, val in settings:
         try:
-            r = requests.get(ESP32_CTRL_URL, params={'var': var, 'val': val}, timeout=3)
+            r = requests.get(cam.ctrl_url, params={'var': var, 'val': val}, timeout=3)
             if r.status_code == 200:
                 ok += 1
         except Exception:
             pass
-    print(f'Camera low-light config: {ok}/{len(settings)} settings applied', flush=True)
+    print(f'[{cam.label}] Camera low-light config: {ok}/{len(settings)} settings applied', flush=True)
 
 
-def main():
-    global _last_live_frame
-    mq = make_mqtt()
-    threading.Thread(target=get_yolo, daemon=True, name='yolo-warmup').start()
-    threading.Thread(target=telegram_command_loop, daemon=True, name='tg-cmd').start()
-    snap_url = SNAP_URL_OVERRIDE if SNAP_URL_OVERRIDE else f'{FRIGATE_URL}/api/{CAMERA_NAME}/latest.jpg'
-    print(f'Polling {snap_url} every {POLL_INTERVAL}s', flush=True)
-    print(f'NOTIFY_MIN_CONF={NOTIFY_MIN_CONF} NOTIFY_COOLDOWN={NOTIFY_COOLDOWN}s SAVE_COOLDOWN={SAVE_COOLDOWN}s', flush=True)
-    configure_esp32_camera()
+def poll_camera(cam, mq):
+    st = STATE[cam.name]
+    print(f'[{cam.label}] Polling {cam.snap_url} every {POLL_INTERVAL}s', flush=True)
+    configure_esp32_camera(cam)
 
     last_save = 0.0
     last_hash = ''
-    tmp_path = os.path.join(SAVE_DIR, '.poll_tmp.jpg')
+    tmp_path = os.path.join(cam.save_dir, '.poll_tmp.jpg')
     stale_logged = False
 
     while True:
         try:
             now = time.time()
-            check_offline_alert()
-            check_faces_reload()
-            resp = requests.get(snap_url, timeout=SNAP_TIMEOUT)
+            check_offline_alert(cam)
+            resp = requests.get(cam.snap_url, timeout=SNAP_TIMEOUT)
             if resp.status_code == 200 and len(resp.content) > 1000:
                 frame_hash = hashlib.md5(resp.content).hexdigest()
                 if frame_hash == last_hash:
                     # Stale frame: camera frozen or offline
                     if not stale_logged:
-                        print(f'Stale frame (md5={frame_hash[:8]}), camera may be offline', flush=True)
+                        print(f'[{cam.label}] Stale frame (md5={frame_hash[:8]}), camera may be offline', flush=True)
                         stale_logged = True
                     time.sleep(POLL_INTERVAL)
                     continue
@@ -783,45 +826,62 @@ def main():
                 last_hash = frame_hash
                 # Camera coming back after a gap likely rebooted and lost its
                 # sensor settings — reapply them
-                if now - _last_live_frame > 60:
-                    print(f'Camera recovered after {int(now - _last_live_frame)}s gap, reapplying settings', flush=True)
-                    configure_esp32_camera()
-                _last_live_frame = now
+                if now - st.last_live_frame > 60:
+                    print(f'[{cam.label}] Camera recovered after {int(now - st.last_live_frame)}s gap, reapplying settings', flush=True)
+                    configure_esp32_camera(cam)
+                st.last_live_frame = now
                 with open(tmp_path, 'wb') as f:
                     f.write(resp.content)
                 detections, det_boxes = run_yolo(tmp_path)
-                confirmed = confirm_detections(detections)
+                confirmed = confirm_detections(detections, st.streak)
                 draw_boxes(tmp_path, [b for b in det_boxes if b[0] in confirmed])
                 stamp_timestamp(tmp_path)  # after YOLO so the text can't affect detection
                 # Always print detections for visibility
                 det_str = ' '.join(f'{k}={v:.2f}' for k, v in detections.items()) if detections else '-'
                 if detections:
-                    print(f'YOLO: {det_str}', flush=True)
-                mq.publish('emhealth/doorscope/motion', json.dumps({'motion': 1}))
+                    print(f'[{cam.label}] YOLO: {det_str}', flush=True)
+                mq.publish(f'{cam.topic}/motion', json.dumps({'motion': 1}))
                 if detections:
                     for cls, conf in detections.items():
-                        mq.publish(f'emhealth/doorscope/yolo/{cls.replace(" ","_")}',
+                        mq.publish(f'{cam.topic}/yolo/{cls.replace(" ","_")}',
                                    json.dumps({'confidence': round(conf, 2), 'detected': 1}))
                 else:
-                    mq.publish('emhealth/doorscope/yolo/none',
+                    mq.publish(f'{cam.topic}/yolo/none',
                                json.dumps({'confidence': 0.0, 'detected': 1}))
                 # 連続フレーム確認済みの検知だけ通知する。確認済みなら保存クールダウンを
                 # 飛ばして必ず保存する(notify_phone側に別のクールダウンがある)
                 if confirmed:
-                    print(f'Confirmed ({CONFIRM_FRAMES} frames): {confirmed}', flush=True)
+                    print(f'[{cam.label}] Confirmed ({CONFIRM_FRAMES} frames): {confirmed}', flush=True)
                 if confirmed or now - last_save >= SAVE_COOLDOWN:
                     last_save = now
                     ts = datetime.fromtimestamp(now, tz=JST).strftime('%Y%m%d_%H%M%S')
                     rid = os.urandom(4).hex()
-                    save_path = os.path.join(SAVE_DIR, f'{ts}_{rid}.jpg')
+                    save_path = os.path.join(cam.save_dir, f'{ts}_{rid}.jpg')
                     import shutil; shutil.copy(tmp_path, save_path)
-                    print(f'Saved {save_path} ({len(resp.content)}b) det={det_str}', flush=True)
+                    print(f'[{cam.label}] Saved {save_path} ({len(resp.content)}b) det={det_str}', flush=True)
                     if confirmed:
-                        notify_phone(save_path, confirmed)
+                        notify_phone(cam, save_path, confirmed)
             else:
-                print(f'Poll: {resp.status_code} {len(resp.content)}b', flush=True)
+                print(f'[{cam.label}] Poll: {resp.status_code} {len(resp.content)}b', flush=True)
         except Exception as e:
-            print(f'Poll error: {e}', flush=True)
+            print(f'[{cam.label}] Poll error: {e}', flush=True)
+        time.sleep(POLL_INTERVAL)
+
+
+def main():
+    mq = make_mqtt()
+    threading.Thread(target=get_yolo, daemon=True, name='yolo-warmup').start()
+    threading.Thread(target=telegram_command_loop, daemon=True, name='tg-cmd').start()
+    print(f'{len(CAMERAS)} camera(s), NOTIFY_MIN_CONF={NOTIFY_MIN_CONF} '
+          f'NOTIFY_COOLDOWN={NOTIFY_COOLDOWN}s SAVE_COOLDOWN={SAVE_COOLDOWN}s', flush=True)
+    for cam in CAMERAS:
+        threading.Thread(target=poll_camera, args=(cam, mq), daemon=True,
+                         name=f'poll-{cam.name or "camera"}').start()
+    while True:
+        try:
+            check_faces_reload()
+        except Exception as e:
+            print(f'Face reload error: {e}', flush=True)
         time.sleep(POLL_INTERVAL)
 
 if __name__ == '__main__':

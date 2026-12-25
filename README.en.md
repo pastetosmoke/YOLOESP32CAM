@@ -33,7 +33,17 @@ docker compose up -d                # add --profile bot for the Discord bot
 docker logs -f doorscope-subscriber
 ```
 
-Discord commands: `/now`, `/status`, `/bright`, `/cam`, `/register`, `/menu`.
+### Several cameras
+
+List them in `.env`; all cameras are then polled in parallel. If `CAMERAS` is empty, the single `SNAP_URL` camera is used.
+
+```bash
+CAMERAS=entrance=http://192.168.1.151,back=http://192.168.1.152
+```
+
+Give each board its own IP. Confirmation, cooldown and offline alerts are tracked per camera. Snapshots go to `snapshots/<name>/` and MQTT topics to `emhealth/doorscope/<name>/...`. All cameras share one YOLO model and frames are inferred one at a time, so with many cameras use `yolo11n.pt` or a longer `POLL_INTERVAL`.
+
+Discord commands: `/now`, `/status`, `/bright`, `/cam`, `/register`, `/menu`. With several cameras, pick one with the `camera` option (`/now` and `/status` default to all).
 
 Face recognition is optional: it needs the `face_recognition` package, which is not installed by default.
 

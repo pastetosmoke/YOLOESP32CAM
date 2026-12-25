@@ -17,10 +17,11 @@ import discord
 from discord import app_commands
 from PIL import Image, ImageDraw
 
+from cameras import load_cameras, valid_face_name
+
 TOKEN        = os.getenv('DISCORD_BOT_TOKEN', '')
 GUILD_ID     = int(os.getenv('DISCORD_GUILD_ID', '0'))
-SNAP_URL     = os.getenv('SNAP_URL', 'http://192.168.1.151/capture')
-ESP32_CTRL_URL = os.getenv('ESP32_CTRL_URL', 'http://192.168.1.151/control')
+CAMERAS      = load_cameras()
 SNAP_TIMEOUT = float(os.getenv('SNAP_TIMEOUT', '10'))
 SAVE_DIR     = os.getenv('SAVE_DIR', '/snapshots')
 JST          = datetime.timezone(datetime.timedelta(hours=9))
@@ -58,15 +59,15 @@ def stamp_timestamp(data, when=None):
         return data
 
 
-def capture():
+def capture(cam):
     """Return (jpeg_bytes, source) where source is 'live' or 'cache Ns'."""
     try:
-        r = requests.get(SNAP_URL, timeout=SNAP_TIMEOUT)
+        r = requests.get(cam.snap_url, timeout=SNAP_TIMEOUT)
         if r.status_code == 200 and len(r.content) > 1000:
             return stamp_timestamp(r.content), 'live'
     except Exception as e:
         print(f'capture error: {e}', flush=True)
-    shots = [p for p in glob.glob(os.path.join(SAVE_DIR, '*.jpg'))
+    shots = [p for p in glob.glob(os.path.join(cam.save_dir, '*.jpg'))
              if not os.path.basename(p).startswith('.')]
     if shots:
         latest = max(shots, key=os.path.getmtime)
@@ -76,19 +77,18 @@ def capture():
     return None, 'none'
 
 
-def esp32_set(var, val):
+def esp32_set(cam, var, val):
     try:
-        r = requests.get(ESP32_CTRL_URL, params={'var': var, 'val': val}, timeout=6)
+        r = requests.get(cam.ctrl_url, params={'var': var, 'val': val}, timeout=6)
         return r.status_code == 200
     except Exception as e:
         print(f'esp32_set {var}={val} error: {e}', flush=True)
         return False
 
 
-def esp32_status():
-    url = ESP32_CTRL_URL.rsplit('/', 1)[0] + '/status'
+def esp32_status(cam):
     try:
-        r = requests.get(url, timeout=SNAP_TIMEOUT)
+        r = requests.get(cam.status_url, timeout=SNAP_TIMEOUT)
         if r.status_code == 200:
             return r.json()
     except Exception as e:
@@ -96,21 +96,20 @@ def esp32_status():
     return None
 
 
-def latest_snapshot_age():
-    shots = [p for p in glob.glob(os.path.join(SAVE_DIR, '*.jpg'))
+def latest_snapshot_age(cam):
+    shots = [p for p in glob.glob(os.path.join(cam.save_dir, '*.jpg'))
              if not os.path.basename(p).startswith('.')]
     if not shots:
         return None
     return int(time.time() - max(os.path.getmtime(p) for p in shots))
 
 
-def build_status_text():
+def build_status_text(cam):
     ts = datetime.datetime.now(JST).strftime('%H:%M:%S')
-    cam_host = ESP32_CTRL_URL.split('//')[1].split('/')[0]
-    st = esp32_status()
+    st = esp32_status(cam)
     if st is not None:
         fs = st.get('framesize')
-        cam = (f'ESP32 ({cam_host}): online\n'
+        cam_text = (f'ESP32 ({cam.host}): online\n'
                f'  解像度={_FRAMESIZES.get(fs, fs)} JPEG品質={st.get("quality")}\n'
                f'  brightness={st.get("brightness")} ae_level={st.get("ae_level")} '
                f'contrast={st.get("contrast")} saturation={st.get("saturation")}\n'
@@ -118,18 +117,20 @@ def build_status_text():
                f'ゲイン: agc={st.get("agc")} gainceiling={st.get("gainceiling")}\n'
                f'  awb={st.get("awb")} vflip={st.get("vflip")} hmirror={st.get("hmirror")}')
     else:
-        cam = f'ESP32 ({cam_host}): 応答なし'
-    age = latest_snapshot_age()
+        cam_text = f'ESP32 ({cam.host}): 応答なし'
+    age = latest_snapshot_age(cam)
     snap = f'{age}s前' if age is not None else 'なし'
     up_min = int((time.time() - _started_at) / 60)
-    return (f'```\n[Doorscope status]  {ts}\n'
-            f'{cam}\n'
+    return (f'```\n[{cam.label} status]  {ts}\n'
+            f'{cam_text}\n'
             f'最新スナップショット: {snap} (subscriberの保存)\n'
             f'bot uptime: {up_min}min\n```')
 
 
-def register_face(name):
-    shots = [p for p in glob.glob(os.path.join(SAVE_DIR, '*.jpg'))
+def register_face(cam, name):
+    if not valid_face_name(name):
+        return '名前に使えない文字があります'
+    shots = [p for p in glob.glob(os.path.join(cam.save_dir, '*.jpg'))
              if not os.path.basename(p).startswith('.')]
     if not shots:
         return '登録できる画像がありません'
@@ -185,8 +186,9 @@ def allowed(interaction):
     return not GUILD_ID or interaction.guild_id == GUILD_ID
 
 
-async def send_photo(interaction, caption):
-    data, source = await asyncio.to_thread(capture)
+async def send_photo(interaction, cam, what):
+    caption = f'[{cam.label}] {what}'
+    data, source = await asyncio.to_thread(capture, cam)
     if data is None:
         await interaction.followup.send(f'{caption}\n画像取得失敗（カメラ無応答・キャッシュなし）')
         return
@@ -197,93 +199,137 @@ async def send_photo(interaction, caption):
                                     file=discord.File(io.BytesIO(data), filename=fname))
 
 
+def find_cameras(name):
+    """The named camera, or every camera if no name is given."""
+    return [c for c in CAMERAS if not name or c.name == name]
+
+
+async def need_one(interaction, name):
+    """Settings must go to one specific camera; ask for it if it is ambiguous."""
+    cams = find_cameras(name)
+    if len(cams) == 1:
+        return cams[0]
+    names = ', '.join(c.name for c in CAMERAS)
+    await interaction.followup.send(f'camera を指定してください: {names}')
+    return None
+
+
+async def camera_choices(interaction: discord.Interaction, current: str):
+    return [app_commands.Choice(name=c.name, value=c.name)
+            for c in CAMERAS if c.name and current.lower() in c.name][:25]
+
+
 @client.tree.command(name='now', description='今すぐ写真を撮る')
-async def cmd_now(interaction: discord.Interaction):
+@app_commands.describe(camera='カメラ名（省略するとすべて）')
+@app_commands.autocomplete(camera=camera_choices)
+async def cmd_now(interaction: discord.Interaction, camera: str = ''):
     if not allowed(interaction):
         return
     await interaction.response.defer()
-    await send_photo(interaction, '[Doorscope] now')
+    cams = find_cameras(camera)
+    if not cams:
+        await need_one(interaction, camera)
+    for cam in cams:
+        await send_photo(interaction, cam, 'now')
 
 
 @client.tree.command(name='status', description='カメラとセンサーの状態を表示')
-async def cmd_status(interaction: discord.Interaction):
+@app_commands.describe(camera='カメラ名（省略するとすべて）')
+@app_commands.autocomplete(camera=camera_choices)
+async def cmd_status(interaction: discord.Interaction, camera: str = ''):
     if not allowed(interaction):
         return
     await interaction.response.defer()
-    text = await asyncio.to_thread(build_status_text)
-    await interaction.followup.send(text)
+    cams = find_cameras(camera)
+    if not cams:
+        await need_one(interaction, camera)
+    for cam in cams:
+        await interaction.followup.send(await asyncio.to_thread(build_status_text, cam))
 
 
 @client.tree.command(name='bright', description='明るさ設定 (-2〜2)')
-@app_commands.describe(level='マイナス=暗く、プラス=明るく')
+@app_commands.describe(level='マイナス=暗く、プラス=明るく', camera='カメラ名（複数台のときは必須）')
+@app_commands.autocomplete(camera=camera_choices)
 @app_commands.choices(level=[app_commands.Choice(name=str(n), value=n) for n in (-2, -1, 0, 1, 2)])
-async def cmd_bright(interaction: discord.Interaction, level: app_commands.Choice[int]):
+async def cmd_bright(interaction: discord.Interaction, level: app_commands.Choice[int], camera: str = ''):
     if not allowed(interaction):
         return
     await interaction.response.defer()
+    cam = await need_one(interaction, camera)
+    if cam is None:
+        return
     lvl = level.value
-    ok_b = await asyncio.to_thread(esp32_set, 'brightness', lvl)
-    ok_a = await asyncio.to_thread(esp32_set, 'ae_level', lvl)
+    ok_b = await asyncio.to_thread(esp32_set, cam, 'brightness', lvl)
+    ok_a = await asyncio.to_thread(esp32_set, cam, 'ae_level', lvl)
     state = 'ok' if (ok_b and ok_a) else ('一部失敗' if (ok_b or ok_a) else '失敗(カメラ無応答)')
-    await interaction.followup.send(f'明るさ設定: brightness={lvl} ae_level={lvl} ({state})')
+    await interaction.followup.send(f'[{cam.label}] 明るさ設定: brightness={lvl} ae_level={lvl} ({state})')
     if ok_b or ok_a:
         await asyncio.sleep(2)  # let AE settle before the confirmation shot
-        await send_photo(interaction, '[Doorscope] 確認')
+        await send_photo(interaction, cam, '確認')
 
 
 @client.tree.command(name='cam', description='センサー設定 <var> <val>')
-@app_commands.describe(var='例: contrast, gainceiling, framesize', val='設定値')
-async def cmd_cam(interaction: discord.Interaction, var: str, val: str):
+@app_commands.describe(var='例: contrast, gainceiling, framesize', val='設定値', camera='カメラ名（複数台のときは必須）')
+@app_commands.autocomplete(camera=camera_choices)
+async def cmd_cam(interaction: discord.Interaction, var: str, val: str, camera: str = ''):
     if not allowed(interaction):
         return
     await interaction.response.defer()
-    ok = await asyncio.to_thread(esp32_set, var, val)
-    await interaction.followup.send(f'/cam {var}={val} ({"ok" if ok else "失敗"})')
+    cam = await need_one(interaction, camera)
+    if cam is None:
+        return
+    ok = await asyncio.to_thread(esp32_set, cam, var, val)
+    await interaction.followup.send(f'[{cam.label}] /cam {var}={val} ({"ok" if ok else "失敗"})')
     if ok:
         await asyncio.sleep(2)
-        await send_photo(interaction, '[Doorscope] 確認')
+        await send_photo(interaction, cam, '確認')
 
 
 @client.tree.command(name='register', description='最新画像を既知の顔として登録')
-@app_commands.describe(name='登録する人物名')
-async def cmd_register(interaction: discord.Interaction, name: str):
+@app_commands.describe(name='登録する人物名', camera='カメラ名（複数台のときは必須）')
+@app_commands.autocomplete(camera=camera_choices)
+async def cmd_register(interaction: discord.Interaction, name: str, camera: str = ''):
     if not allowed(interaction):
         return
     await interaction.response.defer()
-    msg = await asyncio.to_thread(register_face, name)
-    await interaction.followup.send(f'[Doorscope] {msg}')
+    cam = await need_one(interaction, camera)
+    if cam is None:
+        return
+    msg = await asyncio.to_thread(register_face, cam, name)
+    await interaction.followup.send(f'[{cam.label}] {msg}')
 
 
 class MenuView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, cam):
         super().__init__(timeout=300)
+        self.cam = cam
 
     async def _apply(self, interaction, var, val, label):
         await interaction.response.defer()
-        ok = await asyncio.to_thread(esp32_set, var, val)
-        await interaction.followup.send(f'{label} ({"ok" if ok else "失敗"})')
+        ok = await asyncio.to_thread(esp32_set, self.cam, var, val)
+        await interaction.followup.send(f'[{self.cam.label}] {label} ({"ok" if ok else "失敗"})')
         if ok:
             await asyncio.sleep(2)
-            await send_photo(interaction, '[Doorscope] 確認')
+            await send_photo(interaction, self.cam, '確認')
 
     async def _brightness(self, interaction, lvl):
         await interaction.response.defer()
-        await asyncio.to_thread(esp32_set, 'brightness', lvl)
-        ok = await asyncio.to_thread(esp32_set, 'ae_level', lvl)
-        await interaction.followup.send(f'明るさ {lvl:+d} ({"ok" if ok else "失敗"})')
+        await asyncio.to_thread(esp32_set, self.cam, 'brightness', lvl)
+        ok = await asyncio.to_thread(esp32_set, self.cam, 'ae_level', lvl)
+        await interaction.followup.send(f'[{self.cam.label}] 明るさ {lvl:+d} ({"ok" if ok else "失敗"})')
         if ok:
             await asyncio.sleep(2)
-            await send_photo(interaction, '[Doorscope] 確認')
+            await send_photo(interaction, self.cam, '確認')
 
     @discord.ui.button(label='📷 今すぐ撮影', style=discord.ButtonStyle.primary, row=0)
     async def b_now(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        await send_photo(interaction, '[Doorscope] now')
+        await send_photo(interaction, self.cam, 'now')
 
     @discord.ui.button(label='📊 ステータス', style=discord.ButtonStyle.secondary, row=0)
     async def b_status(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        await interaction.followup.send(await asyncio.to_thread(build_status_text))
+        await interaction.followup.send(await asyncio.to_thread(build_status_text, self.cam))
 
     @discord.ui.button(label='暗く -1', style=discord.ButtonStyle.secondary, row=1)
     async def b_dark(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -314,18 +360,24 @@ class MenuView(discord.ui.View):
         await interaction.response.defer()
         ok = 0
         for var, val in STANDARD_SETTINGS:
-            if await asyncio.to_thread(esp32_set, var, val):
+            if await asyncio.to_thread(esp32_set, self.cam, var, val):
                 ok += 1
-        await interaction.followup.send(f'標準設定を再適用しました ({ok}/{len(STANDARD_SETTINGS)})')
+        await interaction.followup.send(f'[{self.cam.label}] 標準設定を再適用しました ({ok}/{len(STANDARD_SETTINGS)})')
         await asyncio.sleep(2)
-        await send_photo(interaction, '[Doorscope] 確認')
+        await send_photo(interaction, self.cam, '確認')
 
 
 @client.tree.command(name='menu', description='ボタン操作メニューを開く')
-async def cmd_menu(interaction: discord.Interaction):
+@app_commands.describe(camera='カメラ名（複数台のときは必須）')
+@app_commands.autocomplete(camera=camera_choices)
+async def cmd_menu(interaction: discord.Interaction, camera: str = ''):
     if not allowed(interaction):
         return
-    await interaction.response.send_message('[Doorscope] 操作メニュー', view=MenuView())
+    await interaction.response.defer()
+    cam = await need_one(interaction, camera)
+    if cam is None:
+        return
+    await interaction.followup.send(f'[{cam.label}] 操作メニュー', view=MenuView(cam))
 
 
 if __name__ == '__main__':

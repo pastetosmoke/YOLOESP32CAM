@@ -81,24 +81,40 @@ docker logs -f doorscope-subscriber
 
 顔認識（`[Known: 名前]` 表示）は任意機能です。`face_recognition` はdlibのビルドが必要なため標準では入れておらず、その場合は `[Unknown person 1.00]` と表示されます。
 
-### 3. 死活監視（任意）
+### 3. 複数台で使う（任意）
 
-カメラとコンテナを確認し、状態が変わったときだけDiscordに通知します。`jq` が必要です。
+`.env` の `CAMERAS` に「名前=アドレス」をカンマ区切りで並べると、全カメラを並行して監視します。空なら `SNAP_URL` の1台だけで動きます。
+
+```bash
+CAMERAS=entrance=http://192.168.1.151,back=http://192.168.1.152
+```
+
+- ファームは全台共通です。書き込む前に `secrets.h` の `STATIC_IP` を1台ずつ変えるか、ルーターでIPを固定してください。
+- 連続検知の判定、通知間隔、オフライン警告はカメラごとに独立しています。1台が止まっても、ほかのカメラの監視は続きます。
+- 画像は `snapshots/<名前>/`、MQTTは `emhealth/doorscope/<名前>/...` に分かれます。登録した顔は全台で共有します。
+- YOLOのモデルは全台で1つを共有し、推論は1枚ずつ順番に行います。1枚の推論時間×台数が `POLL_INTERVAL` を超えると撮影間隔が延びるので、`yolo11n.pt` にするか間隔を長くしてください。
+- 設定を変えたら `docker compose up -d` で反映します。
+
+### 4. 死活監視（任意）
+
+カメラとコンテナを確認し、状態が変わったときだけDiscordに通知します。監視対象は `.env` から読みます。`jq` が必要です。
 
 ```cron
-*/5 * * * * CAM_URL=http://192.168.1.151/capture /path/to/server/doorscope_watch.sh
+*/5 * * * * /path/to/server/doorscope_watch.sh
 ```
 
 ## Discordコマンド
 
 | コマンド | 動作 |
 |---|---|
-| `/now` | 今すぐ撮影 |
-| `/status` | カメラとセンサーの状態 |
+| `/now` | 今すぐ撮影（カメラ省略時は全台） |
+| `/status` | カメラとセンサーの状態（カメラ省略時は全台） |
 | `/bright` | 明るさ（-2〜2） |
 | `/cam <var> <val>` | センサー設定を直接変更 |
 | `/register <name>` | 最新画像を既知の顔として登録 |
 | `/menu` | ボタン操作メニュー |
+
+複数台のときは、どのコマンドでも `camera` でカメラを選べます。`/now` と `/status` 以外では必須です。Telegramでは `/bright 1 back` のように末尾に名前を付けます。
 
 ## 検知の調整
 
@@ -106,6 +122,7 @@ docker logs -f doorscope-subscriber
 |---|---|---|
 | `NOTIFY_MIN_CONF` | 0.45 | YOLOの信頼度のしきい値 |
 | `YOLO_CONFIRM_FRAMES` | 2 | この回数連続で検知したら通知（夜間の単発誤検知対策） |
+| `CAMERAS` | （空） | 複数台のときのカメラ一覧 |
 | `POLL_INTERVAL` | 3 | 撮影間隔（秒）。長くすると取りこぼしが増える |
 | `NOTIFY_COOLDOWN` | 60 | 通知の最短間隔（秒） |
 | `YOLO_MODEL` | yolo11s.pt | 軽くするなら `yolo11n.pt` |

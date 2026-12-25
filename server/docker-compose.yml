@@ -18,6 +18,7 @@ services:
       - MODEL_DIR=/model
     volumes:
       - ./subscriber.py:/subscriber.py:ro
+      - ./cameras.py:/cameras.py:ro
       - ./requirements.txt:/requirements.txt:ro
       - ./snapshots:/snapshots
       - yolo-model:/model
@@ -40,6 +41,7 @@ services:
       - SAVE_DIR=/snapshots
     volumes:
       - ./discord_bot.py:/discord_bot.py:ro
+      - ./cameras.py:/cameras.py:ro
       - ./snapshots:/snapshots
       - pip-cache:/root/.cache/pip
     command: sh -c "pip install discord.py==2.6.3 requests pillow && exec python -u /discord_bot.py"
