@@ -1,0 +1,58 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  doorscope-subscriber:
+    image: python:3.12-slim
+    container_name: doorscope-subscriber
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    env_file: .env
+    environment:
+      - TZ=Asia/Tokyo
+      - SAVE_DIR=/snapshots
+      - MODEL_DIR=/model
+    volumes:
+      - ./subscriber.py:/subscriber.py:ro
+      - ./requirements.txt:/requirements.txt:ro
+      - ./snapshots:/snapshots
+      - yolo-model:/model
+      - pip-cache:/root/.cache/pip
+    # ultralytics pulls the GUI build of OpenCV; replace it with the headless one
+    command: >
+      sh -c "pip install -r /requirements.txt &&
+             pip uninstall -y opencv-python;
+             pip install --force-reinstall --no-deps opencv-python-headless &&
+             exec python -u /subscriber.py"
+
+  doorscope-discord:
+    profiles: [bot]
+    image: python:3.12-slim
+    container_name: doorscope-discord
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - TZ=Asia/Tokyo
+      - SAVE_DIR=/snapshots
+    volumes:
+      - ./discord_bot.py:/discord_bot.py:ro
+      - ./snapshots:/snapshots
+      - pip-cache:/root/.cache/pip
+    command: sh -c "pip install discord.py==2.6.3 requests pillow && exec python -u /discord_bot.py"
+
+  snapshot-viewer:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8096:80"  # no authentication: keep it off the LAN/Internet
+    volumes:
+      - ./snapshots:/snapshots:ro
+      - ./nginx-snapshots.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  yolo-model:
+  pip-cache:

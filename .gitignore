@@ -1,0 +1,19 @@
+# secrets
+.env
+secrets.h
+# images / faces / models
+snapshots/
+known_faces/
+*.jpg
+*.pt
+# runtime
+*.log
+*.state
+__pycache__/
+*.pyc
+# firmware build / KiCad local state
+build/
+*.bin
+*.elf
+*.kicad_prl
+*-backups/

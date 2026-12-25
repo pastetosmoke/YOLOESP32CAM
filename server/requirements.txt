@@ -1,0 +1,4 @@
+requests
+paho-mqtt>=2.1
+ultralytics
+opencv-python-headless
